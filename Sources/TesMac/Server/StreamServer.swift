@@ -58,10 +58,19 @@ final class StreamServer {
 
     func stop() {
         queue.async {
-            self.listener?.cancel()
+            let listener = self.listener
             self.listener = nil
-            for c in self.clients.values { c.connection.cancel() }
+            listener?.newConnectionHandler = nil
+            listener?.stateUpdateHandler = nil
+            listener?.cancel()
+            let clients = Array(self.clients.values)
             self.clients.removeAll()
+            for client in clients {
+                client.connection.stateUpdateHandler = nil
+                client.connection.cancel()
+            }
+            self.port = 0
+            self.publishCount()
         }
     }
 
@@ -77,21 +86,34 @@ final class StreamServer {
             if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
                 tcp.noDelay = true
             }
-            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: p)!)
-            l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
-            l.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: p) ?? .any)
+            l.newConnectionHandler = { [weak self, weak l] conn in
+                guard let self, let l, self.listener === l else { conn.cancel(); return }
+                self.accept(conn)
+            }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self, let l, self.listener === l else { return }
+                let failure: NWError
                 switch state {
                 case .ready:
-                    self.port = p
-                    NSLog("TesMac: listening on port \(p)")
-                    self.onPortReady?(p)
-                case .failed(let err):
-                    NSLog("TesMac: port \(p) failed: \(err)")
-                    l.cancel()
-                    self.listen(index: index + 1)
-                default: break
+                    guard let bound = l.port?.rawValue else { return }
+                    self.port = bound
+                    NSLog("TesMac: listening on port \(bound)")
+                    self.onPortReady?(bound)
+                    return
+                case .failed(let error):
+                    failure = error
+                case .waiting(.posix(let code)) where code == .EADDRINUSE || code == .EACCES:
+                    failure = .posix(code)
+                default:
+                    return
                 }
+                NSLog("TesMac: port \(p) failed: \(failure)")
+                self.listener = nil
+                l.newConnectionHandler = nil
+                l.stateUpdateHandler = nil
+                l.cancel()
+                self.listen(index: index + 1)
             }
             listener = l
             l.start(queue: queue)
@@ -145,10 +167,17 @@ final class StreamServer {
                 return
             }
             // Only the page this server served may open the socket.
-            if let origin = headers["origin"], let host = headers["host"],
-               URL(string: origin)?.host?.lowercased() != host.split(separator: ":").first.map({ String($0).lowercased() }) {
-                respond(conn, status: "403 Forbidden", type: "text/plain", body: Data("bad origin".utf8))
-                return
+            if let origin = headers["origin"] {
+                guard let host = headers["host"],
+                      let expected = URLComponents(string: "http://\(host)"),
+                      let actual = URLComponents(string: origin),
+                      actual.scheme?.lowercased() == "http",
+                      let expectedHost = expected.host?.lowercased(),
+                      actual.host?.lowercased() == expectedHost,
+                      (actual.port ?? 80) == (expected.port ?? 80) else {
+                    respond(conn, status: "403 Forbidden", type: "text/plain", body: Data("bad origin".utf8))
+                    return
+                }
             }
             upgrade(conn, key: key)
             return
@@ -190,10 +219,15 @@ final class StreamServer {
         if case let .hostPort(h, _) = conn.endpoint { host = "\(h)" } else { host = "?" }
         let client = Client(connection: conn, host: host)
         clients[client.id] = client
-        conn.stateUpdateHandler = { [weak self] state in
+        conn.stateUpdateHandler = { [weak self, weak client] state in
+            guard let self, let client else { return }
             switch state {
-            case .failed, .cancelled: self?.drop(client)
-            default: break
+            case .failed, .cancelled:
+                client.connection.stateUpdateHandler = nil
+                self.drop(client)
+                client.connection.cancel()
+            default:
+                break
             }
         }
         readFrames(client)
@@ -255,9 +289,9 @@ final class StreamServer {
         }
         failures[client.host] = nil
         client.authed = true
+        publishCount()  // before the delegate, so the engine sees a viewer when it starts capture
         delegate?.serverClientJoined(client)
         delegate?.server(client, sent: obj)  // carries viewport size + capabilities
-        publishCount()
     }
 
     private func drop(_ client: Client) {
@@ -318,7 +352,8 @@ final class StreamServer {
             }
             if c.needsKeyframe {
                 guard isKey else { wantKey = true; continue }
-                if !c.sentInit, let initSegment {
+                if !c.sentInit {
+                    guard let initSegment else { wantKey = true; continue }
                     rawSend(c, binary(.initSegment, initSegment))
                     c.sentInit = true
                 }
@@ -335,6 +370,20 @@ final class StreamServer {
             c.sentInit = false
             c.needsKeyframe = true
         }
+    }
+
+    private var h264Available = true
+
+    /// When the Mac cannot encode H.264, every car is moved to JPEG frames.
+    func setH264Available(_ available: Bool) {
+        h264Available = available
+        if !available { for client in authedClients { applyH264Availability(to: client) } }
+    }
+
+    func applyH264Availability(to client: Client) {
+        guard !h264Available, !client.wantsJPEG else { return }
+        client.wantsJPEG = true
+        sendJSON(client, ["t": "jpeg-required"])
     }
 
     var hasJPEGClients: Bool { authedClients.contains { $0.wantsJPEG } }

@@ -1,6 +1,32 @@
 "use strict";
 // TesMac car page: PIN pairing, H.264 over Media Source Extensions (JPEG fallback),
 // PCM audio through Web Audio, and touch-to-mouse input. Works on plain http.
+//
+// Protocol: one WebSocket at ws://<host>/ws. Text frames are JSON control messages,
+// binary frames are media with a one-byte tag.
+//
+// Car -> Mac (JSON, field "t"):
+//   auth   {pin, w, h, mse, audio}  first message; w/h = screen size in device pixels,
+//                                   mse = can play H.264 through Media Source Extensions
+//   view   {w, h}                   screen size changed (resize, full screen)
+//   mode   {jpeg}                   switch this car to JPEG frames
+//   audio  {on}                     start or stop sending audio
+//   kf     {}                       resend the init segment and a keyframe
+//   q      {v: "motion"|"detail"}   stream quality
+//   size   {v: "normal"|"large"|"larger"}  text size (virtual display resolution)
+//   p      {k: "down"|"move"|"up"|"cancel", x, y, b}  pointer; x/y in 0..1, b 0 = left, 2 = right
+//   wheel  {dx, dy, x, y}           scroll in pixels
+//   text   {s}                      type a string
+//   key    {k}                      special key: Enter, Backspace, Tab, Escape, Arrow*, ...
+//
+// Mac -> car:
+//   JSON  auth  {ok, error?}         PIN result
+//   JSON  jpeg-required {}           the Mac can't encode H.264; switch to JPEG
+//   JSON  codec {codec, w, h}        before each keyframe; codec like "avc1.640028"
+//   bin   0x01 + fMP4 init segment (ftyp + moov)
+//   bin   0x02 + fMP4 media segment (moof + mdat), one frame each
+//   bin   0x03 + JPEG frame
+//   bin   0x04 + uint32 LE sample rate + interleaved stereo Int16 LE PCM
 
 const $ = (id) => document.getElementById(id);
 const TAG = { INIT: 1, MEDIA: 2, JPEG: 3, AUDIO: 4 };
@@ -116,6 +142,7 @@ function onControl(m) {
       return;
     }
     state.authed = true;
+    state.codec = null; // the Mac may have restarted: always build a fresh player
     localStorage.setItem("tesmac.pin", state.pin);
     banner("");
     showStage();
@@ -124,6 +151,8 @@ function onControl(m) {
     send({ t: "size", v: state.size });
     updateButtons();
     if (state.jpegMode) useJPEG("This browser can't play the video stream; using image mode.");
+  } else if (m.t === "jpeg-required") {
+    useJPEG("H.264 unavailable on the Mac; using image mode.");
   } else if (m.t === "codec") {
     if (!state.jpegMode && m.codec !== state.codec) setupMSE(m.codec);
   }

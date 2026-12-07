@@ -19,21 +19,68 @@ enum TextSize: String, CaseIterable, Identifiable {
 }
 
 /// Owns the virtual display, capture, encoders and server, and wires them together.
-/// Lifecycle state is only touched from @MainActor methods; delegate callbacks arrive on the server queue.
+///
+/// Threading: lifecycle state is touched only from @MainActor methods, one lifecycle task at a time.
+/// Server delegate callbacks arrive on the server queue and hop to main in order.
 final class Engine: StreamServerDelegate {
     let server: StreamServer
-    private let capturer = Capturer()
-    private let jpeg = JPEGEncoder()
-    private let input = InputInjector()
+    private let capturer: Capturer
+    private let pipeline: Pipeline
+    private let input = InputInjector()  // touched on the server queue only
 
-    private var display: TMVirtualDisplay?
-    private let pipeline = Pipeline()
-    private var teardownWork: DispatchWorkItem?
-    private var reconfigureTask: Task<Void, Never>?
-    private var requestedSize: (Int, Int) = (1920, 1200)
+    @MainActor private var display: TMVirtualDisplay?
+    @MainActor private var lifecycleTask: Task<Void, Never>?
+    @MainActor private var shuttingDown = false
+    @MainActor private var requestedSize: (Int, Int) = (1920, 1200)
+    @MainActor private(set) var quality: Quality = .motion
+    @MainActor private(set) var textSize: TextSize = .normal
 
-    private(set) var quality: Quality = .motion
-    private(set) var textSize: TextSize = .normal
+    /// UI hooks, always called on the main actor.
+    var onStatus: ((String) -> Void)?
+    var onViewers: ((Int) -> Void)?
+    var onPort: ((UInt16) -> Void)?
+    var onQuality: ((Quality) -> Void)?
+    var onTextSize: ((TextSize) -> Void)?
+
+    init(webRoot: URL, pin: String) {
+        let server = StreamServer(webRoot: webRoot, pin: pin)
+        let capturer = Capturer()
+        let pipeline = Pipeline(queue: capturer.videoQueue, server: server, jpeg: JPEGEncoder())
+        self.server = server
+        self.capturer = capturer
+        self.pipeline = pipeline
+
+        server.delegate = self
+        server.onPortReady = { [weak self] port in
+            DispatchQueue.main.async { self?.onPort?(port) }
+        }
+        capturer.onVideo = { buffer, _ in pipeline.video(buffer) }
+        capturer.onAudio = { pcm, rate in
+            server.queue.async {
+                guard server.hasAudioClients else { return }
+                var payload = Data()
+                var r = UInt32(rate).littleEndian
+                withUnsafeBytes(of: &r) { payload.append(contentsOf: $0) }
+                payload.append(pcm)
+                server.broadcastAudio(payload)
+            }
+        }
+        capturer.onStop = { [weak self] error in
+            guard let self else { return }
+            self.pipeline.setEncoder(nil, active: false)
+            self.onStatus?("Capture stopped: \(error.localizedDescription). Reconnect the car to restart.")
+        }
+    }
+
+    func start() { server.start() }
+
+    /// Runs `body` on the main actor, preserving the order of calls made from the server queue.
+    private func onMain(_ body: @escaping @MainActor (Engine) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated { body(self) }
+        }
+    }
 
     @MainActor func setQuality(_ q: Quality) {
         guard q != quality else { return }
@@ -49,47 +96,12 @@ final class Engine: StreamServerDelegate {
         scheduleReconfigure()
     }
 
-    /// UI hooks, always called on the main actor.
-    var onStatus: ((String) -> Void)?
-    var onViewers: ((Int) -> Void)?
-    var onPort: ((UInt16) -> Void)?
-    var onQuality: ((Quality) -> Void)?
-    var onTextSize: ((TextSize) -> Void)?
-
-    init(webRoot: URL, pin: String) {
-        server = StreamServer(webRoot: webRoot, pin: pin)
-        server.delegate = self
-        server.onPortReady = { [weak self] port in
-            Task { @MainActor in self?.onPort?(port) }
-        }
-        let pipeline = self.pipeline
-        let server = self.server
-        let jpeg = self.jpeg
-        capturer.onVideo = { pixelBuffer, pts in
-            pipeline.video(pixelBuffer, pts: pts, server: server, jpeg: jpeg)
-        }
-        capturer.onAudio = { pcm, rate in
-            server.queue.async {
-                guard server.hasAudioClients else { return }
-                var payload = Data()
-                var r = UInt32(rate).littleEndian
-                withUnsafeBytes(of: &r) { payload.append(contentsOf: $0) }
-                payload.append(pcm)
-                server.broadcastAudio(payload)
-            }
-        }
-        capturer.onStop = { [weak self] _ in
-            Task { @MainActor in self?.onStatus?("Capture stopped. Reconnect the car to restart.") }
-        }
-    }
-
-    func start() { server.start() }
-
     @MainActor func shutdown() async {
-        reconfigureTask?.cancel()
-        await capturer.stop()
-        pipeline.setEncoder(nil)
-        display = nil
+        shuttingDown = true
+        let previous = lifecycleTask
+        previous?.cancel()
+        await previous?.value
+        await clearDisplay()
         server.stop()
     }
 
@@ -106,12 +118,18 @@ final class Engine: StreamServerDelegate {
             let w = (message["w"] as? NSNumber)?.intValue ?? 1920
             let h = (message["h"] as? NSNumber)?.intValue ?? 1200
             server.sendJSON(client, ["t": "auth", "ok": true])
+            server.applyH264Availability(to: client)
             pipeline.requestKeyframe()
-            Task { @MainActor in self.carConnected(width: w, height: h) }
+            onMain { $0.carConnected(width: w, height: h) }
+        case "view":
+            let w = (message["w"] as? NSNumber)?.intValue ?? 1920
+            let h = (message["h"] as? NSNumber)?.intValue ?? 1200
+            onMain { $0.carConnected(width: w, height: h) }
         case "mode":
             client.wantsJPEG = (message["jpeg"] as? Bool) == true
             client.needsKeyframe = true
             client.sentInit = false
+            server.applyH264Availability(to: client)
             pipeline.requestKeyframe()
         case "audio":
             client.audioOn = (message["on"] as? Bool) == true
@@ -120,17 +138,9 @@ final class Engine: StreamServerDelegate {
             client.sentInit = false
             pipeline.requestKeyframe()
         case "q":
-            if let q = Quality(rawValue: message["v"] as? String ?? "") {
-                Task { @MainActor in self.setQuality(q) }
-            }
-        case "view":
-            let w = (message["w"] as? NSNumber)?.intValue ?? 1920
-            let h = (message["h"] as? NSNumber)?.intValue ?? 1200
-            Task { @MainActor in self.carConnected(width: w, height: h) }
+            if let q = Quality(rawValue: message["v"] as? String ?? "") { onMain { $0.setQuality(q) } }
         case "size":
-            if let ts = TextSize(rawValue: message["v"] as? String ?? "") {
-                Task { @MainActor in self.setTextSize(ts) }
-            }
+            if let ts = TextSize(rawValue: message["v"] as? String ?? "") { onMain { $0.setTextSize(ts) } }
         default:
             input.handle(message)
         }
@@ -138,16 +148,15 @@ final class Engine: StreamServerDelegate {
 
     func serverClientsChanged(count: Int) {
         if count == 0 { input.releaseAll() }
-        Task { @MainActor in
-            self.onViewers?(count)
-            if count == 0 { self.scheduleTeardown() } else { self.teardownWork?.cancel() }
+        onMain { engine in
+            engine.onViewers?(count)
+            if count == 0 { engine.scheduleTeardown() }
         }
     }
 
-    // MARK: Display lifecycle
+    // MARK: Display lifecycle (main actor)
 
     @MainActor private func carConnected(width: Int, height: Int) {
-        teardownWork?.cancel()
         requestedSize = (width, height)
         scheduleReconfigure()
     }
@@ -155,180 +164,237 @@ final class Engine: StreamServerDelegate {
     @MainActor private func targetSize() -> (Int, Int) {
         let s = textSize.scale
         func even(_ v: Double) -> Int { max(2, Int(v) & ~1) }
-        var w = Double(requestedSize.0) * s
-        var h = Double(requestedSize.1) * s
-        let maxW = 2560.0, maxH = 1600.0
-        let fit = min(1, maxW / w, maxH / h)
+        var w = Double(max(requestedSize.0, 1)) * s
+        var h = Double(max(requestedSize.1, 1)) * s
+        let fit = min(1, 2560 / w, 1600 / h)
         w *= fit; h *= fit
         return (max(even(w), 640), max(even(h), 400))
     }
 
-    @MainActor private func scheduleReconfigure() {
-        guard server.liveViewers > 0 || display != nil else { return }
-        reconfigureTask?.cancel()
-        reconfigureTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)  // coalesce bursts of resize/quality messages
-            guard !Task.isCancelled else { return }
-            await self.reconfigure()
+    /// Replaces the pending lifecycle step. Steps never overlap: each waits for the previous one.
+    @MainActor private func replaceLifecycle(after delay: UInt64, _ action: @escaping @MainActor (Engine) async -> Void) {
+        guard !shuttingDown else { return }
+        let previous = lifecycleTask
+        previous?.cancel()
+        lifecycleTask = Task { @MainActor [weak self] in
+            await previous?.value
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            await action(self)
         }
     }
 
-    @MainActor private func reconfigure() async {
-        let (w, h) = targetSize()
-        let fps = quality.fps
+    @MainActor private func scheduleReconfigure() {
+        guard server.liveViewers > 0 else { return }
+        replaceLifecycle(after: 300_000_000) { engine in  // coalesce bursts of resize/quality messages
+            guard engine.server.liveViewers > 0 else { return }
+            await engine.reconfigure()
+        }
+    }
+
+    /// Keeps the display a little after the last car leaves, so a quick reconnect doesn't reshuffle windows.
+    @MainActor private func scheduleTeardown() {
+        guard server.liveViewers == 0 else { return }
+        replaceLifecycle(after: 20_000_000_000) { engine in
+            guard engine.server.liveViewers == 0 else { return }
+            await engine.capturer.stop()
+            guard !Task.isCancelled, engine.server.liveViewers == 0 else { return }
+            engine.removeDisplay()
+            engine.onStatus?("Waiting for the car")
+        }
+    }
+
+    @MainActor private func setInputDisplay(_ id: CGDirectDisplayID) {
+        let input = self.input
+        server.queue.sync {
+            guard input.displayID != id else { return }
+            input.releaseAll()
+            input.displayID = id
+        }
+    }
+
+    @MainActor private func removeDisplay() {
+        pipeline.setEncoder(nil, active: false)
+        setInputDisplay(0)
+        display = nil
+    }
+
+    @MainActor private func clearDisplay() async {
         await capturer.stop()
+        removeDisplay()
+    }
+
+    @MainActor private func reconfigure() async {
+        let (requestedWidth, requestedHeight) = targetSize()
+        let mode = quality
+        await capturer.stop()
+        pipeline.setEncoder(nil, active: false)
+        guard !Task.isCancelled, server.liveViewers > 0 else { return }
 
         if let display {
-            if display.width != UInt32(w) || display.height != UInt32(h) {
-                if !display.setWidth(UInt32(w), height: UInt32(h), refreshRate: 60) {
-                    onStatus?("macOS refused the \(w)x\(h) display mode.")
-                }
+            if display.width != UInt32(requestedWidth) || display.height != UInt32(requestedHeight) {
+                _ = display.setWidth(UInt32(requestedWidth), height: UInt32(requestedHeight), refreshRate: 60)
             }
         } else {
             guard TMVirtualDisplay.isAvailable() else {
                 onStatus?("This macOS version has no virtual display support.")
                 return
             }
-            guard let made = TMVirtualDisplay(name: "TesMac", width: UInt32(w), height: UInt32(h),
-                                              refreshRate: 60, serial: 0x7E5A_0001) else {
+            guard let made = TMVirtualDisplay(name: "TesMac", width: UInt32(requestedWidth),
+                                              height: UInt32(requestedHeight), refreshRate: 60,
+                                              serial: 0x7E5A_0001) else {
                 onStatus?("Could not create the virtual display.")
                 return
             }
             display = made
         }
-        guard let display else { return }
-        input.displayID = display.displayID
 
-        let encoder = H264Encoder(width: w, height: h, fps: fps, bitrate: quality.bitrate)
-        pipeline.setEncoder(encoder)
-        let srv = server
-        srv.queue.async { srv.resetVideo() }
+        guard let display else { return }
+        // Use the mode macOS actually accepted, which may differ from the request.
+        let width = Int(display.width)
+        let height = Int(display.height)
+        setInputDisplay(display.displayID)
+        let encoder = H264Encoder(width: width, height: height, fps: mode.fps, bitrate: mode.bitrate)
+        pipeline.setEncoder(encoder, active: true)
 
         do {
-            try await capturer.start(displayID: display.displayID, width: w, height: h, fps: fps)
-            onStatus?("Streaming \(w)x\(h) at \(fps) fps")
+            try await capturer.start(displayID: display.displayID, width: width, height: height, fps: mode.fps)
+            guard !Task.isCancelled else { return }
+            if encoder == nil {
+                onStatus?("H.264 unavailable. Streaming in image mode.")
+            } else if width != requestedWidth || height != requestedHeight {
+                onStatus?("macOS refused \(requestedWidth)x\(requestedHeight). Streaming \(width)x\(height).")
+            } else {
+                onStatus?("Streaming \(width)x\(height) at \(mode.fps) fps")
+            }
         } catch {
+            pipeline.setEncoder(nil, active: false)
+            guard !Task.isCancelled else { return }
             onStatus?("Capture failed: \(error.localizedDescription). Check Screen Recording permission.")
         }
     }
-
-    /// Keeps the display a little after the last car leaves, so a quick reconnect doesn't reshuffle windows.
-    @MainActor private func scheduleTeardown() {
-        teardownWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                guard let self, self.server.liveViewers == 0 else { return }
-                await self.capturer.stop()
-                self.pipeline.setEncoder(nil)
-                self.display = nil
-                self.input.displayID = 0
-                self.onStatus?("Waiting for the car")
-            }
-        }
-        teardownWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
-    }
 }
 
-/// Thread-safe glue between the capture queue, the encoder and the server queue.
+/// Glue between capture, the encoder and the server. Everything here runs on the capture video
+/// queue, so encode, keyframe requests and encoder replacement never race.
 final class Pipeline {
-    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private let server: StreamServer
+    private let jpeg: JPEGEncoder
     private var encoder: H264Encoder?
-    private var initSegment: Data?
+    private var format: (initSegment: Data, codec: String)?
+    private var active = false
+    private var generation: UInt64 = 0
     private var sequence: UInt32 = 0
-    private var firstPTS: CMTime?
+    /// MP4 timeline: advances one frame duration per emitted frame and keeps running across
+    /// encoder swaps, so the car's SourceBuffer never sees a gap or a jump backwards.
+    private var nextDecodeTime: UInt64 = 0
     private var lastBuffer: CVPixelBuffer?
-    private var lastFrameAt = Date.distantPast
+    private var lastFrameAt = DispatchTime.now()
     private var idleTimer: DispatchSourceTimer?
-    private weak var server: StreamServer?
-    private weak var jpegRef: JPEGEncoder?
 
-    func setEncoder(_ e: H264Encoder?) {
-        lock.lock()
-        encoder?.invalidate()
-        encoder = e
-        initSegment = nil
-        firstPTS = nil
-        lastBuffer = nil
-        lock.unlock()
-        e?.onFrame = { [weak self] frame in self?.encoded(frame, width: e?.width ?? 0, height: e?.height ?? 0) }
-        if e == nil { idleTimer?.cancel(); idleTimer = nil }
+    init(queue: DispatchQueue, server: StreamServer, jpeg: JPEGEncoder) {
+        self.queue = queue
+        self.server = server
+        self.jpeg = jpeg
+    }
+
+    /// Called from the engine's main-actor lifecycle. Never call it on `queue`.
+    func setEncoder(_ replacement: H264Encoder?, active: Bool) {
+        queue.sync {
+            generation &+= 1
+            idleTimer?.cancel()
+            idleTimer = nil
+            lastBuffer = nil
+            format = nil
+            encoder?.invalidate()  // safe: encoder callbacks only queue.async back here
+            encoder = replacement
+            self.active = active
+            let available = !active || replacement != nil
+            let server = self.server
+            server.queue.async {
+                server.resetVideo()
+                server.setH264Available(available)
+            }
+        }
     }
 
     func requestKeyframe() {
-        lock.lock()
-        let e = encoder
-        let buffer = lastBuffer
-        let idle = Date().timeIntervalSince(lastFrameAt) > 0.2
-        lock.unlock()
-        e?.requestKeyframe()
-        // A still screen produces no frames, so resubmit the last image to deliver the keyframe now.
-        if idle, let buffer, let e { e.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock())) }
-    }
-
-    func video(_ pixelBuffer: CVPixelBuffer, pts: CMTime, server: StreamServer, jpeg: JPEGEncoder) {
-        lock.lock()
-        let e = encoder
-        lastBuffer = pixelBuffer
-        lastFrameAt = Date()
-        self.server = server
-        jpegRef = jpeg
-        if idleTimer == nil { startIdleTimer() }
-        lock.unlock()
-
-        e?.encode(pixelBuffer, pts: pts)
-        if server.hasJPEGClients {
-            jpeg.encode(pixelBuffer) { data in server.queue.async { server.broadcastJPEG(data) } }
+        queue.async { [weak self] in
+            guard let self, let encoder = self.encoder else { return }
+            encoder.requestKeyframe()
+            // A still screen produces no frames, so resubmit the last image to deliver the keyframe now.
+            if let buffer = self.lastBuffer, self.idleFor(200_000_000) { self.submit(buffer) }
         }
     }
 
-    /// While the screen is still, repeat the last frame twice a second so the car's player
-    /// never runs dry and the timeline keeps moving.
-    private func startIdleTimer() {
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
-        t.schedule(deadline: .now() + 0.5, repeating: 0.5)
-        t.setEventHandler { [weak self] in
+    /// ScreenCaptureKit calls this on `queue`.
+    func video(_ buffer: CVPixelBuffer) {
+        guard active else { return }
+        lastBuffer = buffer
+        lastFrameAt = .now()
+        if idleTimer == nil {
+            // While the screen is still, repeat the last frame twice a second so the car's player stays fed.
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            let current = generation
+            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            timer.setEventHandler { [weak self] in
+                guard let self, self.generation == current,
+                      self.idleFor(450_000_000), let buffer = self.lastBuffer else { return }
+                self.submit(buffer)
+            }
+            idleTimer = timer
+            timer.resume()
+        }
+        submit(buffer)
+    }
+
+    private func idleFor(_ nanoseconds: UInt64) -> Bool {
+        DispatchTime.now().uptimeNanoseconds - lastFrameAt.uptimeNanoseconds >= nanoseconds
+    }
+
+    private func submit(_ buffer: CVPixelBuffer) {
+        let current = generation
+        encoder?.encode(buffer) { [weak self] frame in
             guard let self else { return }
-            self.lock.lock()
-            let stale = Date().timeIntervalSince(self.lastFrameAt) > 0.45
-            let e = self.encoder
-            let buffer = self.lastBuffer
-            let server = self.server
-            let jpeg = self.jpegRef
-            self.lock.unlock()
-            guard stale, let buffer else { return }
-            e?.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
-            if let server, let jpeg, server.hasJPEGClients {
-                jpeg.encode(buffer) { data in server.queue.async { server.broadcastJPEG(data) } }
+            self.queue.async { [weak self] in
+                guard let self, self.generation == current else { return }
+                guard let frame else { self.encoder?.requestKeyframe(); return }
+                self.encoded(frame)
             }
         }
-        idleTimer = t
-        t.resume()
+
+        let server = self.server
+        guard server.queue.sync(execute: { server.hasJPEGClients }) else { return }
+        jpeg.encode(buffer) { [weak self] data in
+            self?.queue.async { [weak self] in
+                guard let self, self.generation == current else { return }
+                server.queue.async { server.broadcastJPEG(data) }
+            }
+        }
     }
 
-    private func encoded(_ frame: H264Encoder.Frame, width: Int, height: Int) {
-        lock.lock()
+    private func encoded(_ frame: H264Encoder.Frame) {
+        guard let encoder else { return }
+        let width = encoder.width
+        let height = encoder.height
         if let avcC = frame.avcC {
-            let fresh = FMP4.initSegment(width: width, height: height, avcC: avcC)
-            if fresh != initSegment { initSegment = fresh }
+            format = (FMP4.initSegment(width: width, height: height, avcC: avcC), FMP4.codecString(avcC: avcC))
         }
-        if firstPTS == nil { firstPTS = frame.pts }
-        let elapsed = CMTimeSubtract(frame.pts, firstPTS!)
-        let decodeTime = UInt64(max(0, CMTimeGetSeconds(elapsed)) * Double(FMP4.timescale))
-        sequence &+= 1
-        let fps = max(1, encoder?.fps ?? 60)
-        let segment = FMP4.mediaSegment(sequence: sequence, decodeTime: decodeTime,
-                                        duration: FMP4.timescale / UInt32(fps),
-                                        isKey: frame.isKey, avccSample: frame.avccSample)
-        let initSeg = initSegment
-        let srv = server
-        let codec = frame.avcC.map(FMP4.codecString)
-        lock.unlock()
+        guard let format else { encoder.requestKeyframe(); return }
 
-        guard let srv else { return }
-        srv.queue.async { [weak self] in
-            if frame.isKey, let codec { srv.broadcastJSON(["t": "codec", "codec": codec, "w": width, "h": height]) }
-            if srv.broadcastVideo(initSegment: initSeg, segment: segment, isKey: frame.isKey) {
+        let duration = FMP4.timescale / UInt32(max(encoder.fps, 1))
+        sequence &+= 1
+        let segment = FMP4.mediaSegment(sequence: sequence, decodeTime: nextDecodeTime, duration: duration,
+                                        isKey: frame.isKey, avccSample: frame.avccSample)
+        nextDecodeTime += UInt64(duration)
+
+        let server = self.server
+        server.queue.async { [weak self] in
+            if frame.isKey {
+                server.broadcastJSON(["t": "codec", "codec": format.codec, "w": width, "h": height])
+            }
+            if server.broadcastVideo(initSegment: format.initSegment, segment: segment, isKey: frame.isKey) {
                 self?.requestKeyframe()
             }
         }

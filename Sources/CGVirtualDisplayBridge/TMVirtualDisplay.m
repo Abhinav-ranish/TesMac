@@ -77,6 +77,7 @@
     CGVirtualDisplayMode *mode = [(CGVirtualDisplayMode *)[NSClassFromString(@"CGVirtualDisplayMode") alloc]
         initWithWidth:width height:height refreshRate:refreshRate];
     CGVirtualDisplaySettings *settings = [[NSClassFromString(@"CGVirtualDisplaySettings") alloc] init];
+    if (mode == nil || settings == nil) return NO;
     settings.modes = @[ mode ];
     settings.hiDPI = 0;
     BOOL ok = [(CGVirtualDisplay *)_display applySettings:settings];

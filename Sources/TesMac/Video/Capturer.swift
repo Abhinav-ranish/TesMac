@@ -4,8 +4,13 @@ import AudioToolbox
 import ScreenCaptureKit
 
 enum CaptureError: Error, LocalizedError {
-    case displayNotFound
-    var errorDescription: String? { "The virtual display did not appear in ScreenCaptureKit." }
+    case displayNotFound, stoppedDuringStart
+    var errorDescription: String? {
+        switch self {
+        case .displayNotFound: return "The virtual display did not appear in ScreenCaptureKit."
+        case .stoppedDuringStart: return "ScreenCaptureKit stopped during startup."
+        }
+    }
 }
 
 /// Captures one display (video) plus system audio with ScreenCaptureKit.
@@ -16,11 +21,12 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideo: ((CVPixelBuffer, CMTime) -> Void)?
     /// Interleaved little-endian Int16 PCM plus its sample rate.
     var onAudio: ((Data, Int) -> Void)?
-    var onStop: ((Error?) -> Void)?
+    var onStop: (@MainActor (Error) -> Void)?
 
     private var stream: SCStream?
+    private let streamLock = NSLock()
 
-    func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) async throws {
+    @MainActor func start(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) async throws {
         var display: SCDisplay?
         // A new virtual display takes a moment to show up in the shareable content list.
         for _ in 0..<40 {
@@ -47,20 +53,52 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: config, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await s.startCapture()
-        stream = s
+        try Task.checkCancellation()
+        streamLock.withLock { stream = s }
+        do {
+            try await s.startCapture()
+            try Task.checkCancellation()
+            guard isCurrent(s) else { throw CaptureError.stoppedDuringStart }
+        } catch {
+            if clearIfCurrent(s) { try? await s.stopCapture() }
+            drainOutputs()
+            throw error
+        }
     }
 
-    func stop() async {
-        guard let s = stream else { return }
-        stream = nil
-        try? await s.stopCapture()
+    @MainActor func stop() async {
+        let old = streamLock.withLock { () -> SCStream? in
+            let old = stream
+            stream = nil
+            return old
+        }
+        if let old { try? await old.stopCapture() }
+        drainOutputs()
+    }
+
+    private func isCurrent(_ candidate: SCStream) -> Bool {
+        streamLock.withLock { stream === candidate }
+    }
+
+    @discardableResult
+    private func clearIfCurrent(_ candidate: SCStream) -> Bool {
+        streamLock.withLock {
+            guard stream === candidate else { return false }
+            stream = nil
+            return true
+        }
+    }
+
+    /// Waits for in-flight sample callbacks, so nothing from an old stream lands after stop returns.
+    private func drainOutputs() {
+        videoQueue.sync {}
+        audioQueue.sync {}
     }
 
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sampleBuffer.isValid else { return }
+        guard isCurrent(stream), sampleBuffer.isValid else { return }
         switch type {
         case .screen:
             guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
@@ -77,9 +115,11 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        NSLog("TesMac: capture stopped: \(error)")
-        self.stream = nil
-        onStop?(error)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.clearIfCurrent(stream) else { return }
+            NSLog("TesMac: capture stopped: \(error)")
+            MainActor.assumeIsolated { self.onStop?(error) }
+        }
     }
 
     /// ScreenCaptureKit delivers Float32, usually non-interleaved. Converts to stereo Int16 LE.

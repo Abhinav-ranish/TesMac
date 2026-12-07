@@ -3,22 +3,21 @@ import CoreMedia
 import VideoToolbox
 
 /// Hardware H.264 encoder tuned for low latency: no B-frames, real-time, keyframe on demand.
+/// Not thread-safe: call `encode`, `requestKeyframe` and `invalidate` from one serial queue.
 final class H264Encoder {
     struct Frame {
         let avccSample: Data  // length-prefixed NAL units, as MP4 stores them
         let isKey: Bool
-        let pts: CMTime
         let avcC: Data?
     }
 
     let width: Int
     let height: Int
     let fps: Int
-    var onFrame: ((Frame) -> Void)?
 
     private var session: VTCompressionSession?
-    private let lock = NSLock()
     private var forceKey = true
+    private var lastPTS: CMTime?
 
     init?(width: Int, height: Int, fps: Int, bitrate: Int) {
         self.width = width
@@ -59,44 +58,64 @@ final class H264Encoder {
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        let preparation = VTCompressionSessionPrepareToEncodeFrames(session)
+        guard preparation == noErr else {
+            NSLog("TesMac: encoder preparation failed \(preparation)")
+            VTCompressionSessionInvalidate(session)
+            self.session = nil
+            return nil
+        }
     }
 
     deinit { invalidate() }
 
     func requestKeyframe() {
-        lock.lock(); forceKey = true; lock.unlock()
+        forceKey = true
     }
 
-    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+    /// `completion` runs on a VideoToolbox thread with the encoded frame, or nil if it was dropped.
+    func encode(_ pixelBuffer: CVPixelBuffer, completion: @escaping (Frame?) -> Void) {
         guard let session else { return }
-        lock.lock()
+        // VideoToolbox needs strictly increasing timestamps; repeated idle frames reuse old buffers.
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let pts: CMTime
+        if let lastPTS, CMTimeCompare(now, lastPTS) <= 0 {
+            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1_000_000_000))
+        } else {
+            pts = now
+        }
+        lastPTS = pts
+
         let key = forceKey
         forceKey = false
-        lock.unlock()
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
             duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
             frameProperties: props, infoFlagsOut: nil
-        ) { [weak self] status, _, sampleBuffer in
-            guard status == noErr, let sampleBuffer, let self else { return }
-            self.emit(sampleBuffer)
+        ) { status, flags, sampleBuffer in
+            guard status == noErr, !flags.contains(.frameDropped), let sampleBuffer else {
+                completion(nil)
+                return
+            }
+            completion(H264Encoder.makeFrame(sampleBuffer))
         }
         if status != noErr {
             NSLog("TesMac: encode failed \(status)")
-            if key { requestKeyframe() }
+            if key { forceKey = true }
+            completion(nil)
         }
     }
 
-    private func emit(_ sb: CMSampleBuffer) {
-        guard let block = CMSampleBufferGetDataBuffer(sb) else { return }
+    private static func makeFrame(_ sb: CMSampleBuffer) -> Frame? {
+        guard let block = CMSampleBufferGetDataBuffer(sb) else { return nil }
         let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return nil }
         var data = Data(count: length)
         let copied = data.withUnsafeMutableBytes { raw -> OSStatus in
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
         }
-        guard copied == noErr else { return }
+        guard copied == noErr else { return nil }
 
         var isKey = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
@@ -110,7 +129,7 @@ final class H264Encoder {
                fd, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any] {
             avcC = atoms["avcC"] as? Data
         }
-        onFrame?(Frame(avccSample: data, isKey: isKey, pts: CMSampleBufferGetPresentationTimeStamp(sb), avcC: avcC))
+        return Frame(avccSample: data, isKey: isKey, avcC: avcC)
     }
 
     func invalidate() {

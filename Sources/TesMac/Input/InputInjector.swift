@@ -18,7 +18,8 @@ final class InputInjector {
     private func point(_ m: [String: Any]) -> CGPoint? {
         guard displayID != 0,
               let x = (m["x"] as? NSNumber)?.doubleValue,
-              let y = (m["y"] as? NSNumber)?.doubleValue else { return nil }
+              let y = (m["y"] as? NSNumber)?.doubleValue,
+              x.isFinite, y.isFinite else { return nil }
         let b = CGDisplayBounds(displayID)
         let cx = min(max(x, 0), 0.9999)
         let cy = min(max(y, 0), 0.9999)
@@ -75,8 +76,13 @@ final class InputInjector {
     }
 
     private func wheel(_ m: [String: Any]) {
-        let dx = Int32((m["dx"] as? NSNumber)?.doubleValue ?? 0)
-        let dy = Int32((m["dy"] as? NSNumber)?.doubleValue ?? 0)
+        guard displayID != 0 else { return }
+        let x = (m["dx"] as? NSNumber)?.doubleValue ?? 0
+        let y = (m["dy"] as? NSNumber)?.doubleValue ?? 0
+        // Out-of-range or non-finite values would trap on conversion; ignore them.
+        guard x.isFinite, y.isFinite, abs(x) < 100_000, abs(y) < 100_000 else { return }
+        let dx = Int32(x.rounded(.towardZero))
+        let dy = Int32(y.rounded(.towardZero))
         let p = point(m) ?? lastPoint
         guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
                               wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
@@ -96,8 +102,11 @@ final class InputInjector {
         let units = Array(s.utf16)
         var i = 0
         while i < units.count {
-            let chunk = Array(units[i..<min(i + 16, units.count)])
-            i += 16
+            var end = min(i + 16, units.count)
+            // Don't split a surrogate pair (emoji etc.) across two key events.
+            if end < units.count, (0xD800...0xDBFF).contains(units[end - 1]) { end -= 1 }
+            let chunk = Array(units[i..<end])
+            i = end
             for down in [true, false] {
                 guard let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { continue }
                 chunk.withUnsafeBufferPointer { buf in
