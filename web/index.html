@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TesMac</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<section id="connect" class="screen">
+  <div class="card">
+    <h1>TesMac</h1>
+    <p class="hint">Enter the PIN shown in the TesMac menu on your Mac.</p>
+    <div id="pin-display" class="pin">____</div>
+    <div id="keypad" class="keypad"></div>
+    <p id="connect-error" class="error"></p>
+    <p class="hint small">Parked use only.</p>
+  </div>
+</section>
+
+<section id="stage" class="screen hidden">
+  <video id="video" muted playsinline autoplay disablepictureinpicture></video>
+  <img id="jpeg" class="hidden" alt="">
+  <div id="touch"></div>
+  <div id="toolbar" class="toolbar">
+    <button data-act="audio" id="btn-audio">Sound off</button>
+    <button data-act="quality" id="btn-quality">Motion</button>
+    <button data-act="size" id="btn-size">Text: Normal</button>
+    <button data-act="keyboard">Keyboard</button>
+    <button data-act="fullscreen">Full screen</button>
+    <span id="stats" class="stats"></span>
+  </div>
+  <button id="handle" class="handle" aria-label="Show controls"></button>
+  <input id="kbd" class="kbd" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div id="banner" class="banner hidden"></div>
+</section>
+<script src="/app.js"></script>
+</body>
+</html>
